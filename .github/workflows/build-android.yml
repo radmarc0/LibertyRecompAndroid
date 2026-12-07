@@ -1,0 +1,124 @@
+name: Android Build
+
+# Builds a test APK the same way docs/android/BUILDING.md does (Windows + Git Bash),
+# with the de-click audio patch from os/android/ci/declick-audio.patch applied.
+# Run it from the Actions tab ("Run workflow"); it also runs on pushes to main.
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: 'Parallel compile jobs (lower this to 2 if the build runs out of memory)'
+        default: '3'
+        required: false
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NDK_VER: 29.0.14206865
+  STRIP: '1'
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      # Windows runners convert line endings by default, which breaks the patch.
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install CMake and Ninja
+        run: |
+          python -m pip install --upgrade "cmake==3.31.*" ninja
+          cmake --version
+          ninja --version
+
+      - name: Install Android SDK platform and NDK
+        shell: pwsh
+        run: |
+          $sdkmanager = "$env:ANDROID_HOME\cmdline-tools\latest\bin\sdkmanager.bat"
+          "y`n" * 20 | & $sdkmanager --licenses | Out-Null
+          & $sdkmanager --install "ndk;$env:NDK_VER" "platforms;android-35" "build-tools;35.0.0" "platform-tools" | Out-Null
+          Get-ChildItem "$env:ANDROID_HOME\ndk"
+
+      # The scripts are written for Git Bash; give them paths it understands.
+      - name: Export paths for the build scripts
+        run: |
+          echo "ANDROID_HOME=$(cygpath -m "$ANDROID_HOME")" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=$(cygpath -m "$ANDROID_HOME")/ndk/$NDK_VER" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$(cygpath -u "$JAVA_HOME")" >> "$GITHUB_ENV"
+
+      # A fixed signing key, so each test build installs over the previous one
+      # without uninstalling (uninstalling wipes the installed game files).
+      - name: Use the repository's debug signing key
+        run: |
+          mkdir -p "$USERPROFILE/.android"
+          cp os/android/ci/debug.keystore "$USERPROFILE/.android/debug.keystore"
+
+      - name: Fetch pinned dependencies and apply source patches
+        run: python tools/setup_repo.py
+
+      - name: Apply de-click audio patch
+        run: git apply --ignore-whitespace -v os/android/ci/declick-audio.patch
+
+      - name: Build Vulkan driver proxy
+        run: bash os/android/scripts/build_driver_proxy.sh
+
+      - name: Build native libraries
+        run: bash os/android/scripts/build_native.sh "${{ github.event.inputs.jobs || '3' }}"
+
+      - name: Package APK
+        run: |
+          rm -f os/android/app/build/outputs/apk/debug/app-debug.apk
+          bash os/android/scripts/build_apk.sh debug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LibertyRecompAndroid-test-${{ github.run_number }}
+          path: os/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ github.run_number }}
+          path: |
+            out/build/**/CMakeCache.txt
+            out/build/**/CMakeFiles/CMakeConfigureLog.yaml
+            out/build/**/.ninja_log
+          if-no-files-found: ignore
+          retention-days: 7
