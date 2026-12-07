@@ -1,0 +1,100 @@
+--- a/glue/rexglue-sdk-main/include/rex/audio/sdl/sdl_audio_driver.h
++++ b/glue/rexglue-sdk-main/include/rex/audio/sdl/sdl_audio_driver.h
+@@ -55,6 +55,16 @@
+   std::queue<float*> frames_queued_ = {};
+   std::stack<float*> frames_unused_ = {};
+   std::mutex frames_mutex_ = {};
++
++  // De-click state, touched only while frames_mutex_ is held. When the guest
++  // misses a block, the output used to jump from the last sample straight to
++  // zero (and back), which is the audible pop. These let the callback ramp
++  // down into a gap and back up out of it instead.
++  void FadeOutLastSample(float* data, uint8_t channels);
++  static void FadeIn(float* data, uint8_t channels);
++  void RememberLastSample(const float* data, uint8_t channels);
++  float last_sample_[frame_channels_] = {};
++  bool output_silent_ = true;
+ };
+ 
+ }  // namespace rex::audio::sdl
+--- a/glue/rexglue-sdk-main/src/audio/sdl/sdl_audio_driver.cpp
++++ b/glue/rexglue-sdk-main/src/audio/sdl/sdl_audio_driver.cpp
+@@ -238,6 +238,8 @@
+ 
+ void SDLAudioDriver::FlushQueuedFrames() {
+   std::unique_lock<std::mutex> guard(frames_mutex_);
++  output_silent_ = true;
++  std::fill(std::begin(last_sample_), std::end(last_sample_), 0.0f);
+   while (!frames_queued_.empty()) {
+     frames_unused_.push(frames_queued_.front());
+     frames_queued_.pop();
+@@ -269,6 +271,33 @@
+   }
+ }
+ 
++void SDLAudioDriver::FadeOutLastSample(float* data, uint8_t channels) {
++  // Linear ramp from the last played sample to zero across one block (~5 ms).
++  for (uint32_t i = 0; i < channel_samples_; ++i) {
++    const float gain = 1.0f - float(i + 1) / float(channel_samples_);
++    for (uint8_t c = 0; c < channels; ++c) {
++      data[i * channels + c] = last_sample_[c] * gain;
++    }
++  }
++  std::fill(std::begin(last_sample_), std::end(last_sample_), 0.0f);
++}
++
++void SDLAudioDriver::FadeIn(float* data, uint8_t channels) {
++  for (uint32_t i = 0; i < channel_samples_; ++i) {
++    const float gain = float(i + 1) / float(channel_samples_);
++    for (uint8_t c = 0; c < channels; ++c) {
++      data[i * channels + c] *= gain;
++    }
++  }
++}
++
++void SDLAudioDriver::RememberLastSample(const float* data, uint8_t channels) {
++  const float* last = data + (channel_samples_ - 1) * channels;
++  for (uint8_t c = 0; c < channels && c < frame_channels_; ++c) {
++    last_sample_[c] = last[c];
++  }
++}
++
+ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
+                                  [[maybe_unused]] int total_amount) {
+   SCOPE_profile_cpu_f("apu");
+@@ -280,6 +309,7 @@
+   const int sample_count =
+       static_cast<int>(channel_samples_ * std::max<uint8_t>(driver->sdl_device_channels_, 1));
+   const int len = static_cast<int>(sizeof(float) * sample_count);
++  const uint8_t channels = std::max<uint8_t>(driver->sdl_device_channels_, 1);
+   float* data = SDL_stack_alloc(float, sample_count);
+   if (!data) {
+     REXAPU_ERROR("SDLAudioDriver::SDLCallback failed to allocate {} samples", sample_count);
+@@ -308,7 +338,13 @@
+         REXAPU_DEBUG("SDLCallback: no frames queued (silence)");
+         sdl_callback_count++;
+       }
+-      std::memset(data, 0, len);
++      if (!driver->output_silent_) {
++        // First missed block after real audio: ramp down instead of cutting to zero.
++        driver->FadeOutLastSample(data, channels);
++        driver->output_silent_ = true;
++      } else {
++        std::memset(data, 0, len);
++      }
+       if (!SDL_PutAudioStreamData(stream, data, len)) {
+         REXAPU_ERROR("SDL_PutAudioStreamData() failed while filling silence: {}", SDL_GetError());
+         break;
+@@ -333,6 +369,12 @@
+             break;
+         }
+       }
++      if (driver->output_silent_) {
++        // First block after a gap (or at start): ramp up instead of jumping in.
++        FadeIn(data, channels);
++        driver->output_silent_ = false;
++      }
++      driver->RememberLastSample(data, channels);
+       if (!SDL_PutAudioStreamData(stream, data, len)) {
+         REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
+         driver->frames_unused_.push(buffer);
